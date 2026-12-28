@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Frog Jump</title>
+<script src="https://www.youtube.com/game_api/v1"></script>
 <meta name="claude:search" content="An endless vertical jumping game in the style of Doodle Jump. Steer a bouncing frog from platform to platform and climb as high as you can, with touch, mouse or arrow keys.">
 <style>
 :root{--side:#cfe3d8;--ink:#14352b;color-scheme:light;box-sizing:border-box;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)}
@@ -30,7 +31,17 @@ spring:{from:50,chance:.08,jump:1250},balloon:{from:150,chance:.025,speed:550,ti
 const SECTION=500; // metres, never shown to the player
 let section=0,startY=0;
 try{section=+localStorage.getItem('frogSection')||0}catch(e){}
-function save(){try{localStorage.setItem('frogSection',section);localStorage.setItem('frogBest',Math.max(best,height))}catch(e){}}
+// YouTube Playables: on other sites YT is false and browser storage is used
+const YT=!!(window.ytgame&&ytgame.IN_PLAYABLES_ENV);
+let ready=!YT,loaded=false,ytAudio=true;
+function save(){
+  if(YT){
+    if(loaded)ytgame.game.saveData(JSON.stringify({best:Math.max(best,height||0),section,muted})).catch(()=>{});
+    return;
+  }
+  try{localStorage.setItem('frogSection',section);localStorage.setItem('frogBest',Math.max(best,height))}catch(e){}
+}
+function sendScore(){if(YT&&loaded)ytgame.engagement.sendScore({value:best}).catch(()=>{})}
 function addBoost(p,m){
   const r=Math.random();let sum=0;
   for(const k of['rocket','super','tongue','balloon','spring']){
@@ -98,7 +109,7 @@ const SOUNDS={
   best:[[523,523,0,.12,'triangle',.2],[659,659,.12,.12,'triangle',.2],[784,1046,.24,.35,'triangle',.2]]
 };
 function sfx(n){
-  if(muted||!ac)return;
+  if(muted||!ytAudio||!ac)return;
   for(const [a,b,d,len,type,v] of SOUNDS[n]){
     const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime+d;
     o.type=type;o.frequency.setValueAtTime(a,t);o.frequency.exponentialRampToValueAtTime(b,t+len);
@@ -115,6 +126,7 @@ showMute();
 muteBtn.addEventListener('click',()=>{
   muted=!muted;unlock();showMute();muteBtn.blur();
   try{localStorage.setItem('frogMuted',muted?'1':'0')}catch(e){}
+  if(YT)save();
 });
 function resize(){
   const d=Math.min(devicePixelRatio||1,2);
@@ -268,7 +280,7 @@ function update(dt){
     over=true;pointer=null;
     newBest=height>best;sfx(newBest?'best':'hit');
     if(newBest)for(const c of['#ffd54f','#ec407a','#29b6f6','#66bb6a'])burst(200,cam+viewH*.7,c,20);
-    if(height>best){best=height;try{localStorage.setItem('frogBest',best)}catch(e){}}
+    if(height>best){best=height;save();sendScore()}
   }
 }
 function oval(x,y,rx,ry,c){ctx.fillStyle=c;ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,7);ctx.fill()}
@@ -440,7 +452,7 @@ function draw(){
       text('Frog Jump',200,viewH/2-70,54);
       text('Hold where you want to go, or use ← →',200,viewH/2+5,17);
     }
-    text(paused?'Tap to resume':'Tap to play',200,viewH/2+60,24);
+    text(!ready?'Loading…':paused?'Tap to resume':'Tap to play',200,viewH/2+60,24);
   }
   ctx.restore();
 }
@@ -448,6 +460,7 @@ const toWorld=e=>(e.clientX-cv.getBoundingClientRect().left-(cw-viewW)/2)/scale;
 let endedAt=0;
 cv.addEventListener('pointerdown',e=>{
   unlock();
+  if(!ready)return;
   if(!started||paused){started=true;paused=false;return}
   if(over){
     if(performance.now()-endedAt>300){
@@ -463,6 +476,7 @@ for(const n of['pointerup','pointercancel'])cv.addEventListener(n,()=>pointer=nu
 addEventListener('keydown',e=>{
   if(e.key.startsWith('Arrow')||e.key===' ')e.preventDefault();
   keys[e.key]=true;unlock();
+  if(!ready)return;
   if((!started||paused)&&(e.key===' '||e.key==='Enter'||e.key.startsWith('Arrow'))){started=true;paused=false;return}
   if(over&&(e.key===' '||e.key==='Enter'))reset();
 });
@@ -471,7 +485,7 @@ addEventListener('blur',()=>{for(const k in keys)keys[k]=false;pointer=null});
 addEventListener('resize',resize);
 addEventListener('pagehide',save);
 document.addEventListener('visibilitychange',()=>{
-  if(!document.hidden)return;
+  if(YT||!document.hidden)return;
   save();pointer=null;
   if(started&&!over)paused=true;
   if(ac)ac.suspend();
@@ -488,7 +502,25 @@ function loop(now){
   while(acc>=STEP){if(started&&!paused&&!over){update(STEP);if(over)endedAt=now}acc-=STEP}
   draw();requestAnimationFrame(loop);
 }
-resize();reset();spawn();requestAnimationFrame(loop);
+async function startYouTube(){
+  ytgame.game.firstFrameReady();
+  ytAudio=ytgame.system.isAudioEnabled();
+  ytgame.system.onAudioEnabledChange(on=>{ytAudio=on;if(ac){if(on)ac.resume();else ac.suspend()}});
+  ytgame.system.onPause(()=>{paused=true;pointer=null;save();if(ac)ac.suspend()});
+  ytgame.system.onResume(()=>{paused=false;last=performance.now();if(ac&&ytAudio)ac.resume()});
+  best=0;section=0;muted=false;
+  try{
+    const data=await ytgame.game.loadData();
+    loaded=true;
+    const s=data?JSON.parse(data):{};
+    best=s.best||0;section=s.section||0;muted=!!s.muted;
+  }catch(e){ytgame.health.logError()}
+  showMute();reset();spawn();
+  ytgame.game.gameReady();
+  ready=true;
+}
+resize();reset();spawn();
+requestAnimationFrame(t=>{loop(t);if(YT)startYouTube()});
 </script>
 </body>
 </html>
