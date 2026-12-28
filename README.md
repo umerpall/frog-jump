@@ -2,7 +2,7 @@
 
 An endless vertical jumping game. Your frog bounces on its own. You steer it, and climb as high as you can.
 
-**Play now:** [add your GitHub Pages link here]
+**Play now:** https://umerpall.github.io/frog-jump
 
 ## How to play
 - **Phone:** touch and hold where you want the frog to go
