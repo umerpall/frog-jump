@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Frog Jump</title>
+<meta name="claude:search" content="An endless vertical jumping game in the style of Doodle Jump. Steer a bouncing frog from platform to platform and climb as high as you can, with touch, mouse or arrow keys.">
+<style>
+:root{--side:#cfe3d8;--ink:#14352b;color-scheme:light;box-sizing:border-box;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--side:#0f241d;--ink:#e6f5ec;color-scheme:dark}}
+:root[data-theme="dark"]{--side:#0f241d;--ink:#e6f5ec;color-scheme:dark}
+html,body{margin:0;height:100%;overflow:hidden}
+body{background:var(--side);color:var(--ink);font:16px system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+html,body{overscroll-behavior:none}
+#mute{position:fixed;top:calc(env(safe-area-inset-top,0px) + 8px);left:50%;transform:translateX(-50%);width:44px;height:44px;border:0;border-radius:50%;background:#ffffffd9;font-size:22px;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Frog Jump game. Use left and right arrow keys to steer."></canvas>
+<button id="mute" type="button" aria-label="Mute or unmute sound">🔊</button>
+<script>
+const W=400,G=1500,JUMP=750,SPEED=320,STEP=1/120;
+// Add new types to these lists. "from" is the height in metres where each first appears.
+const PLATFORMS={normal:{color:'#2f8f46',top:'#7ed957'},moving:{from:100,color:'#1f6fb2',top:'#62c3f5'},weak:{from:200,color:'#7a4a21',top:'#c08a4f'}};
+const ENEMIES={snake:{from:350,speed:50,r:18},bird:{from:700,speed:130,r:15},rock:{from:0,speed:30,r:20}};
+const WATER={from:500};
+const BOOSTS={tongue:{from:100,chance:.03,time:30}, // from: 100 for testing, 2000 in the final plan
+spring:{from:50,chance:.08,jump:1250},balloon:{from:150,chance:.025,speed:550,time:2.5},rocket:{from:300,chance:.008,speed:1100,time:2.5}};
+const SECTION=500; // metres, never shown to the player
+let section=0,startY=0;
+try{section=+localStorage.getItem('frogSection')||0}catch(e){}
+function save(){try{localStorage.setItem('frogSection',section);localStorage.setItem('frogBest',Math.max(best,height))}catch(e){}}
+function addBoost(p,m){
+  const r=Math.random();let sum=0;
+  for(const k of['rocket','super','tongue','balloon','spring']){
+    if(m<BOOSTS[k].from)continue;
+    sum+=BOOSTS[k].chance;
+    if(r<sum){p.boost=k;return}
+  }
+}
+let enemies,water,nextEnemy,clock=0,flies=[],licks=[];
+const REACH=95; // how close a snake or fly must be before the tongue strikes
+const TEST=false; // set to false before release to use the planned heights
+const AT=TEST?
+  {tongue:100,wind:150,slope:200,rain:400,mushroom:450,boss:600,bossEvery:500,night:750,web:800,ice:950,space:1300}:
+  {tongue:2000,wind:2000,slope:2000,rain:4000,mushroom:4000,boss:5000,bossEvery:4000,night:6000,web:6000,ice:8000,space:10000};
+BOOSTS.tongue.from=AT.tongue;
+BOOSTS.tongue.time=12; // common pink pill
+BOOSTS.super={from:AT.tongue,chance:.005,time:30}; // rare golden pill
+let boss=null,nextBoss=0,bossCount=0;
+// Only one weather at a time, in stretches with calm between them.
+const weatherAt=y=>{
+  if(y-startY<=500||y>=AT.space*10||y%1600>=700)return null;
+  const on=['wind','rain','night','ice'].filter(k=>y>=AT[k]*10);
+  return on.length?on[Math.floor(y/1600)%on.length]:null;
+};
+const windAt=y=>weatherAt(y)==='wind'?(Math.floor(y/1600)%2?1:-1):0;
+const lowG=y=>y>=AT.space*10&&y%1600<900;
+function special(p,m){
+  const r=Math.random();
+  if(m>=AT.mushroom&&r>=.16&&r<.24)p.kind='mushroom';
+  else if(m>=AT.web&&r>=.24&&r<.34)p.kind='glue';
+  if(p.kind)p.boost=null;
+}
+function drawSpecial(p,y,t){
+  const x=p.x+35;
+  if(p.kind==='mushroom'){
+    oval(x,y+14,10,12,'#ffe0b2');oval(x,y+5,35,11,'#e53935');oval(x-14,y+2,5,3,'#fff');oval(x+12,y+4,6,3,'#fff');
+  }else{
+    // golden glue: a glossy puddle on the platform with drips
+    oval(x,y+7,36,10,t.color);
+    oval(x,y+3,34,8,'#f9a825');oval(x,y+1,30,6,'#ffca28');
+    for(const [dx,len] of[[-22,13],[-4,19],[19,10]]){
+      ctx.fillStyle='#f9a825';ctx.fillRect(x+dx-3,y+5,6,len);oval(x+dx,y+5+len,4.5,5.5,'#f9a825');
+    }
+    oval(x-14,y-1,8,2.5,'#fff8e1');oval(x+12,y,4,1.5,'#fff8e1');
+  }
+}
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let cw,ch,scale,viewW,viewH,frog,plats,cam,topY,height,over,best=0,pointer=null;
+const keys={};
+try{best=+localStorage.getItem('frogBest')||0}catch(e){}
+
+let started=false,paused=false,newBest=false,parts=[],ac=null,muted=false;
+try{muted=localStorage.getItem('frogMuted')==='1'}catch(e){}
+function unlock(){
+  try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();if(ac.state==='suspended')ac.resume()}catch(e){}
+}
+// each note: start pitch, end pitch, delay, length, wave, volume
+const SOUNDS={
+  jump:[[260,520,0,.1,'sine',.15]],
+  spring:[[200,900,0,.28,'triangle',.25]],
+  pickup:[[520,520,0,.08,'square',.08],[780,780,.08,.14,'square',.08]],
+  lick:[[900,200,0,.12,'sawtooth',.12]],
+  danger:[[180,120,0,.25,'sawtooth',.18],[180,120,.3,.25,'sawtooth',.18]],
+  hit:[[300,70,0,.45,'triangle',.3]],
+  best:[[523,523,0,.12,'triangle',.2],[659,659,.12,.12,'triangle',.2],[784,1046,.24,.35,'triangle',.2]]
+};
+function sfx(n){
+  if(muted||!ac)return;
+  for(const [a,b,d,len,type,v] of SOUNDS[n]){
+    const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime+d;
+    o.type=type;o.frequency.setValueAtTime(a,t);o.frequency.exponentialRampToValueAtTime(b,t+len);
+    g.gain.setValueAtTime(v,t);g.gain.exponentialRampToValueAtTime(.001,t+len);
+    o.connect(g);g.connect(ac.destination);o.start(t);o.stop(t+len);
+  }
+}
+function burst(x,y,c,n){
+  for(let i=0;i<n;i++)parts.push({x,y,c,vx:(Math.random()-.5)*260,vy:Math.random()*220,t:.3+Math.random()*.4});
+}
+const muteBtn=document.getElementById('mute');
+const showMute=()=>muteBtn.textContent=muted?'🔇':'🔊';
+showMute();
+muteBtn.addEventListener('click',()=>{
+  muted=!muted;unlock();showMute();muteBtn.blur();
+  try{localStorage.setItem('frogMuted',muted?'1':'0')}catch(e){}
+});
+function resize(){
+  const d=Math.min(devicePixelRatio||1,2);
+  cw=cv.clientWidth;ch=cv.clientHeight;
+  cv.width=cw*d;cv.height=ch*d;ctx.setTransform(d,0,0,d,0,0);
+  scale=Math.min(cw/W,ch/640);viewW=W*scale;viewH=ch/scale;
+}
+function reset(){
+  startY=section*SECTION*10;
+  frog={x:200,y:startY,vy:JUMP,face:1,fly:null};
+  plats=[{x:165,y:startY,type:'normal'}];
+  cam=startY-90;topY=startY;height=section*SECTION;over=false;enemies=[];
+  water=height>=WATER.from?startY-600:null;
+  nextEnemy=Math.max(ENEMIES.snake.from*10,startY+700);
+  frog.tongue=0;flies=[];licks=[];
+  frog.vx=0;frog.slide=0;frog.slideT=0;frog.stuck=0;boss=null;nextBoss=AT.boss*10;bossCount=0;
+  while(nextBoss<=startY+500){nextBoss+=AT.bossEvery*10;bossCount++}
+}
+function spawn(){
+  while(topY<cam+viewH+100){
+    const hard=Math.min(topY/20000,1); // gaps widen gently, always reachable
+    const gap=55+hard*40+Math.random()*(30+hard*30); // at most 155; a jump reaches 187
+    const icy=weatherAt(topY+gap)==='ice';
+    topY+=icy?Math.min(gap,85):gap;
+    const m=topY/10;
+    // The path up is always solid. Cracked platforms are extras, so they never block the way.
+    const moving=!icy&&m>=PLATFORMS.moving.from&&(m<PLATFORMS.moving.from+40||Math.random()<.15+hard*.3);
+    plats.push({x:icy?Math.max(0,Math.min(W-70,plats[plats.length-1].x+(Math.random()-.5)*220)):Math.random()*(W-70),y:topY,type:moving?'moving':'normal',vx:moving?(Math.random()<.5?-1:1)*(50+hard*60):0});
+    if(!moving){addBoost(plats[plats.length-1],m);special(plats[plats.length-1],m)}
+    if(m>=PLATFORMS.weak.from&&Math.random()<.3)plats.push({x:Math.random()*(W-70),y:topY-gap/2,type:'weak',vx:0});
+    if(m>=100&&Math.random()<.25)flies.push({x:Math.random()*W,y:topY+40});
+    if(topY>=nextEnemy){
+      const type=m>=AT.space?'rock':m>=ENEMIES.bird.from&&Math.random()<.5?'bird':'snake';
+      const side=Math.random()<.5?-1:1;
+      enemies.push({type,x:side<0?W+30:-30,y:topY+25,vx:side*ENEMIES[type].speed*(1+hard*.5)});
+      nextEnemy=topY+1400-hard*300+Math.random()*300;
+      // a second platform at hazard height, so there is another way past
+      plats.push({x:(plats[plats.length-1].x+165)%(W-70),y:topY,type:'normal',vx:0});
+    }
+  }
+}
+function update(dt){
+  let dir=(keys.ArrowRight?1:0)-(keys.ArrowLeft?1:0);
+  if(pointer!==null){const dx=pointer-frog.x;if(Math.abs(dx)>6)dir=Math.sign(dx)}
+  if(dir)frog.face=dir;
+  const wet=weatherAt(frog.y),grip=wet==='ice'?2.5:wet==='rain'?5:60;
+  frog.vx+=(dir*SPEED-frog.vx)*Math.min(1,dt*grip);
+  frog.slideT=Math.max(0,frog.slideT-dt);
+  const push=frog.fly?0:windAt(frog.y)*110+(frog.slideT?frog.slide:0);
+  frog.goo=Math.max(0,(frog.goo||0)-dt);
+  if(!(frog.stuck>0))frog.x=(frog.x+(frog.vx+push)*dt+W)%W;
+  const was=frog.y;clock+=dt;
+  for(const p of plats){
+    if(p.vx){p.x+=p.vx*dt;if(p.x<0||p.x>W-70){p.x=Math.max(0,Math.min(W-70,p.x));p.vx*=-1}}
+    if(p.broken)p.fall=(p.fall||0)+260*dt;
+  }
+  for(const e of enemies){
+    if(e.y>cam+viewH)continue; // waits until on screen
+    e.x+=e.vx*dt;
+    if(e.x<-30)e.x=W+30;else if(e.x>W+30)e.x=-30;
+  }
+  if(frog.fly){
+    frog.fly.t-=dt;frog.vy=BOOSTS[frog.fly.type].speed;
+    if(frog.fly.t<=0){frog.fly=null;frog.vy=450}
+  }else if(frog.stuck>0){
+    frog.stuck-=dt;frog.vy=frog.stuck>0?0:JUMP;
+  }else frog.vy-=G*(lowG(frog.y)?.6:1)*dt;
+  frog.y+=frog.vy*dt;
+  if(!frog.fly)for(const p of plats){
+    if(p.boost&&p.boost!=='spring'&&Math.hypot(frog.x-p.x-35,frog.y-p.y)<45){
+      if(p.boost==='tongue'||p.boost==='super'){
+        const strong=p.boost==='super';
+        // a pink pill never replaces a golden one that is still active
+        if(strong||!(frog.sup&&frog.tongue)){frog.tongue=BOOSTS[p.boost].time;frog.sup=strong}
+      }
+      else frog.fly={type:p.boost,t:BOOSTS[p.boost].time};
+      sfx('pickup');burst(frog.x,frog.y+25,'#ffd54f',22);
+      p.boost=null;break;
+    }
+  }
+  if(!frog.fly&&frog.vy<0)for(const p of plats){
+    const d=Math.min(Math.abs(frog.x-p.x-35),W-Math.abs(frog.x-p.x-35));
+    if(!p.broken&&was>=p.y&&frog.y<=p.y&&d<48){
+      if(p.type==='weak'){p.broken=true;continue}
+      frog.y=p.y;frog.vy=p.boost==='spring'&&d<40?BOOSTS.spring.jump:JUMP;
+      frog.squash=.16;
+      if(frog.vy>JUMP){sfx('spring');burst(frog.x,frog.y,'#ffee58',12)}else{sfx('jump');burst(frog.x,frog.y,'#ffffff',4)}
+      if(p.kind==='mushroom'){frog.vy=950;frog.slide=Math.random()<.5?-170:170;frog.slideT=.7}
+      else if(p.kind==='glue'){frog.stuck=.75;frog.vy=0;frog.slideT=0;frog.goo=1;frog.gooY=p.y}
+      else if(weatherAt(p.y)==='ice')p.broken=true;
+      break;
+    }
+  }
+  height=Math.max(height,Math.floor(frog.y/10));
+  if(Math.floor(height/SECTION)>section){section=Math.floor(height/SECTION);save()}
+  cam=Math.max(cam,frog.y-viewH*.55);
+  spawn();
+  plats=plats.filter(p=>p.y>cam-40&&!(p.fall>200));
+  enemies=enemies.filter(e=>e.y>cam-40);
+  flies=flies.filter(f=>f.y>cam-40);
+  frog.tongue=Math.max(0,frog.tongue-dt);
+  if(!boss&&frog.y>=nextBoss){
+    boss={t:0,x:(frog.x+200)%W,y:cam-60};sfx('danger');
+    nextBoss+=AT.bossEvery*10;
+  }
+  let bossHit=false;
+  if(frog.tongue&&frog.sup)boss=null; // only the golden pill chases the giant snake away
+  if(boss){
+    boss.t+=dt;
+    // slow chase from below, a little faster than the water so it always arrives first
+    const rise=Math.min(40+(height-WATER.from)/30,85)+15;
+    boss.x+=Math.sign(frog.x-boss.x)*55*dt;
+    boss.y=Math.max(boss.y+rise*dt,cam-50,water===null?-1e9:water+60);
+    // two seconds of warning before it can hurt
+    bossHit=boss.t>2&&Math.hypot(frog.x-boss.x,frog.y+24-boss.y)<45;
+    if(boss.t>20)boss=null;
+  }
+  for(const l of licks)l.t-=dt;
+  licks=licks.filter(l=>l.t>0);
+  if(frog.tongue){
+    const near=o=>{
+      const ox=(o.x-frog.x+W*1.5)%W-W/2,oy=o.y-frog.y-28;
+      if(Math.hypot(ox,oy)>REACH)return false;
+      licks.push({ox,oy,t:.22});sfx('lick');burst(o.x,o.y,'#ec407a',10);return true;
+    };
+    flies=flies.filter(f=>!near(f));
+    enemies=enemies.filter(e=>!(e.type==='snake'&&near(e)));
+  }
+  if(height>=WATER.from){
+    if(water===null){water=cam-60;sfx('danger')}
+    water=Math.max(water+Math.min(40+(height-WATER.from)/30,85)*dt,frog.y>startY+400?cam-120:water);
+  }
+  // falling onto a small hazard squashes it and bounces the frog
+  if(frog.vy<0&&!frog.fly){
+    let stomped=false;
+    enemies=enemies.filter(e=>{
+      let d=Math.abs(frog.x-e.x);d=Math.min(d,W-d);
+      const on=d<ENEMIES[e.type].r+22&&frog.y>=e.y-4&&frog.y<=e.y+ENEMIES[e.type].r+8;
+      if(on)stomped=true;
+      return !on;
+    });
+    if(stomped){frog.vy=JUMP;frog.squash=.16;sfx('spring');burst(frog.x,frog.y,'#ff8a65',16)}
+  }
+  // golden pill only: water and falling bounce the frog back up
+  if(frog.tongue&&frog.sup){
+    const floor=Math.max(cam-10,water===null?-1e9:water);
+    if(frog.y<floor){frog.y=floor;frog.vy=1100;frog.stuck=0}
+  }
+  const hit=enemies.some(e=>{let d=Math.abs(frog.x-e.x);d=Math.min(d,W-d);return Math.hypot(d,frog.y+24-e.y)<ENEMIES[e.type].r+9});
+  if((((hit&&!frog.tongue)||(bossHit&&!(frog.tongue&&frog.sup)))&&!frog.fly)||frog.y<cam-40||(water!==null&&frog.y<water)){
+    over=true;pointer=null;
+    newBest=height>best;sfx(newBest?'best':'hit');
+    if(newBest)for(const c of['#ffd54f','#ec407a','#29b6f6','#66bb6a'])burst(200,cam+viewH*.7,c,20);
+    if(height>best){best=height;try{localStorage.setItem('frogBest',best)}catch(e){}}
+  }
+}
+function oval(x,y,rx,ry,c){ctx.fillStyle=c;ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,7);ctx.fill()}
+function drawFrog(x,y){
+  const up=frog.vy>250;
+  oval(x-17,y-(up?2:8),9,up?14:8,'#3f9b32');oval(x+17,y-(up?2:8),9,up?14:8,'#3f9b32');
+  oval(x,y-22,23,21,'#5cc43e');oval(x,y-15,14,12,'#d9f59a');
+  for(const s of[-1,1]){
+    oval(x+s*12,y-41,10,10,'#5cc43e');oval(x+s*12,y-41,7,7,'#fff');
+    oval(x+s*12+frog.face*2,y-41,3.5,3.5,'#14251a');
+  }
+  ctx.strokeStyle='#14251a';ctx.lineWidth=2;ctx.beginPath();ctx.arc(x,y-31,8,.3,2.85);ctx.stroke();
+}
+function drawBoost(type,x,y){
+  if(type==='balloon'){
+    ctx.strokeStyle='#555';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(x,y+18);ctx.lineTo(x,y+40);ctx.stroke();
+    oval(x,y,16,20,'#e91e63');oval(x-5,y-7,4,6,'#ff80ab');
+  }else if(type==='super'){
+    oval(x,y+4,19+Math.sin(clock*6)*2,19+Math.sin(clock*6)*2,'#ff8f00');oval(x,y+4,15,15,'#ffe082');
+    ctx.fillStyle='#e65100';ctx.beginPath();
+    for(let i=0;i<10;i++){const a=i*Math.PI/5-Math.PI/2,r=i%2?5:12;ctx.lineTo(x+Math.cos(a)*r,y+4+Math.sin(a)*r)}
+    ctx.fill();
+  }else if(type==='tongue'){
+    oval(x,y+4,17,17,'#f06292');oval(x,y+4,13,13,'#fff8e1');
+    oval(x,y+2,6,4,'#880e4f');oval(x,y+9,4,7,'#ec407a');
+  }else{
+    oval(x,y+22,6,9+Math.sin(clock*30)*3,'#ff9800');oval(x,y,10,22,'#eceff1');
+    oval(x,y-16,7,8,'#e53935');oval(x,y-3,4,4,'#1e88e5');
+  }
+}
+function text(t,x,y,size,align){
+  ctx.font=`800 ${size}px system-ui,sans-serif`;ctx.textAlign=align||'center';
+  ctx.lineWidth=5;ctx.lineJoin='round';ctx.strokeStyle='#fff';ctx.strokeText(t,x,y);
+  ctx.fillStyle='#14352b';ctx.fillText(t,x,y);
+}
+function draw(){
+  ctx.clearRect(0,0,cw,ch);
+  ctx.save();ctx.translate((cw-viewW)/2,0);ctx.scale(scale,scale);
+  ctx.beginPath();ctx.rect(0,0,W,viewH);ctx.clip();
+  const sky=ctx.createLinearGradient(0,0,0,viewH);
+  const space=cam>=AT.space*10;
+  sky.addColorStop(0,space?'#0b1033':'#8fd3ff');sky.addColorStop(1,space?'#3b2a6b':'#e4f8ff');
+  ctx.fillStyle=sky;ctx.fillRect(0,0,W,viewH);
+  const sy=y=>viewH-(y-cam);
+  for(let y=Math.floor(cam/70)*70;y<cam+viewH+70;y+=70){
+    const w=windAt(y);if(!w)continue;
+    const x=((clock*w*220+y*1.7)%(W+120)+W+120)%(W+120)-60;
+    ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=3;ctx.lineCap='round';
+    ctx.beginPath();ctx.moveTo(x,sy(y));ctx.quadraticCurveTo(x+w*30,sy(y)-8,x+w*60,sy(y));ctx.stroke();
+    oval(x+w*75,sy(y)+Math.sin(clock*6+y)*6,7,4,'#8bc34a');
+  }
+  for(const p of plats){
+    const t=PLATFORMS[p.type],y=sy(p.y)+(p.fall||0);
+    if(p.type==='weak'){
+      const split=p.broken?9:0;
+      for(const s of[-1,1]){
+        const c=p.x+35+s*split;
+        ctx.fillStyle=t.color;ctx.fillRect(s<0?c-35:c,y,35,18);
+        ctx.fillStyle=t.top;ctx.fillRect(s<0?c-35:c,y,35,11);
+      }
+      if(!p.broken){
+        ctx.strokeStyle='#3d2210';ctx.lineWidth=2.5;ctx.beginPath();
+        ctx.moveTo(p.x+38,y);ctx.lineTo(p.x+31,y+6);ctx.lineTo(p.x+39,y+11);ctx.lineTo(p.x+33,y+18);ctx.stroke();
+      }
+    }else if(p.kind)drawSpecial(p,y,t);
+    else{const ice=weatherAt(p.y)==='ice';oval(p.x+35,y+7,36,10,ice?'#4f9ec4':t.color);oval(p.x+35,y+4,33,6,ice?'#e1f5fe':t.top)}
+    if(p.boost==='spring'){
+      // friendly bounce pad: rounded blue coil with a yellow cushion
+      const cx=p.x+35;
+      ctx.lineCap='round';ctx.lineWidth=5;ctx.strokeStyle='#29b6f6';
+      for(let i=0;i<3;i++){ctx.beginPath();ctx.ellipse(cx,y-2-i*6,12,3.5,0,0,7);ctx.stroke()}
+      oval(cx,y-19,19,7,'#f9a825');oval(cx,y-21,19,6,'#ffee58');oval(cx-7,y-23,5,2,'#fff');
+      ctx.fillStyle='#e65100';ctx.beginPath();ctx.moveTo(cx-5,y-19);ctx.lineTo(cx,y-25);ctx.lineTo(cx+5,y-19);ctx.fill();
+    }else if(p.boost)drawBoost(p.boost,p.x+35,y-24);
+  }
+  for(const e of enemies){
+    const y=sy(e.y),f=Math.sign(e.vx);
+    if(e.type==='rock'){
+      // angry alien with a pulsing red warning ring
+      ctx.strokeStyle='#ff1744';ctx.lineWidth=3;ctx.beginPath();ctx.arc(e.x,y,27+Math.sin(clock*8)*3,0,7);ctx.stroke();
+      ctx.strokeStyle='#76ff03';ctx.beginPath();ctx.moveTo(e.x-8,y-14);ctx.lineTo(e.x-15,y-27);ctx.moveTo(e.x+8,y-14);ctx.lineTo(e.x+15,y-27);ctx.stroke();
+      oval(e.x-15,y-27,4,4,'#ff1744');oval(e.x+15,y-27,4,4,'#ff1744');
+      oval(e.x,y,20,18,'#76ff03');oval(e.x,y-3,9,9,'#fff');oval(e.x+f*2,y-2,4,5,'#b71c1c');
+      ctx.strokeStyle='#1b3a00';ctx.beginPath();ctx.moveTo(e.x-11,y-15);ctx.lineTo(e.x,y-9);ctx.lineTo(e.x+11,y-15);ctx.stroke();
+      ctx.fillStyle='#1b3a00';ctx.fillRect(e.x-9,y+9,18,4);
+      continue;
+    }
+    if(e.type==='snake'){
+      for(let i=4;i>0;i--)oval(e.x-f*i*10,y+Math.sin(clock*8+i)*4,9,9,i%2?'#e8a317':'#c2410c');
+      oval(e.x+f*3,y,14,11,'#c2410c');
+    }else{
+      oval(e.x,y,16,11,'#6b3fa0');oval(e.x-f*3,y-Math.sin(clock*12)*9,9,7,'#4c2a77');
+      oval(e.x+f*18,y+1,6,3,'#f59e0b');
+    }
+    oval(e.x+f*8,y-4,4,4,'#fff');oval(e.x+f*9,y-4,2,2,'#111');
+  }
+  for(const o of[-W,0,W]){
+    if(frog.fly)drawBoost(frog.fly.type,frog.x+o+(frog.fly.type==='rocket'?-28:0),sy(frog.y)-(frog.fly.type==='rocket'?22:80));
+    const fx=frog.x+o,fy2=sy(frog.y),k=(frog.squash||0)/.16;
+    ctx.save();ctx.translate(fx,fy2);ctx.scale(1+.3*k,1-.3*k);ctx.translate(-fx,-fy2);
+    drawFrog(fx,fy2);ctx.restore();
+    // golden strands hold the frog, stretch as it pulls free, then snap
+    if(frog.goo>0&&frog.y-frog.gooY<70){
+      const x=frog.x+o,base=sy(frog.gooY),feet=sy(frog.y)-6;
+      ctx.strokeStyle='#ffb300';ctx.lineCap='round';
+      for(const dx of[-19,-6,7,20]){
+        ctx.lineWidth=frog.stuck>0?5:2.5;ctx.beginPath();ctx.moveTo(x+dx*1.3,base+3);
+        ctx.quadraticCurveTo(x+dx*.4,(base+feet)/2,x+dx,feet);ctx.stroke();
+      }
+      if(frog.stuck>0){oval(x,base-3,27,7,'#ffca28');oval(x-10,base-5,6,2,'#fff8e1')}
+    }
+  }
+  for(const f of flies){
+    const x=f.x+Math.sin(clock*9+f.y)*3,y=sy(f.y)+Math.cos(clock*11+f.y)*3;
+    oval(x-5,y-4,5,3,'#fff');oval(x+5,y-4,5,3,'#fff');oval(x,y,4,5,'#263238');
+  }
+  if(frog.tongue&&(frog.tongue>1.5||Math.sin(clock*25)>0)){
+    const x=frog.x,y=sy(frog.y)-26,g=ctx.createRadialGradient(x,y,20,x,y,46);
+    g.addColorStop(0,'rgba(255,255,255,0)');g.addColorStop(.75,frog.sup?'rgba(255,213,79,.35)':'rgba(255,128,171,.25)');g.addColorStop(1,frog.sup?'rgba(255,160,0,.85)':'rgba(236,64,122,.7)');
+    oval(x,y,46,46,g);
+    ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=3;ctx.lineCap='round';
+    ctx.beginPath();ctx.arc(x,y,39,3.5,4.4);ctx.stroke();
+    for(let i=0;i<4;i++){
+      const a=clock*3+i*Math.PI/2;
+      oval(x+Math.cos(a)*46,y+Math.sin(a)*46,4,4,'#fff176');
+    }
+  }
+  for(const l of licks){
+    const k=l.t/.22,mx=frog.x,my=sy(frog.y)-25,x=mx+l.ox*k,y=my-l.oy*k;
+    ctx.strokeStyle='#ec407a';ctx.lineWidth=6;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(mx,my);ctx.lineTo(x,y);ctx.stroke();
+    oval(x,y,7,7,'#ec407a');
+  }
+  const now=weatherAt(frog.y),fy=sy(frog.y)-22;
+  if(now==='rain'){
+    ctx.strokeStyle='rgba(30,80,160,.55)';ctx.lineWidth=2;ctx.beginPath();
+    for(let i=0;i<45;i++){const x=(i*97)%W,y=(i*61+clock*600)%viewH;ctx.moveTo(x,y);ctx.lineTo(x-4,y+14)}
+    ctx.stroke();
+  }else if(now==='night'){
+    const g=ctx.createRadialGradient(frog.x,fy,70,frog.x,fy,210);
+    g.addColorStop(0,'rgba(5,8,30,0)');g.addColorStop(1,'rgba(5,8,30,.93)');
+    ctx.fillStyle=g;ctx.fillRect(0,0,W,viewH);
+    for(const p of plats)if(!p.broken)oval(p.x+35,sy(p.y)+4,30,2.5,'rgba(190,255,120,.75)');
+  }
+  if(lowG(frog.y)){ctx.strokeStyle='rgba(180,220,255,.8)';ctx.lineWidth=3;ctx.beginPath();ctx.arc(frog.x,fy,44,0,7);ctx.stroke()}
+  if(boss&&(boss.t>2||Math.sin(boss.t*20)>0)){
+    const x=boss.x,y=Math.min(sy(boss.y),viewH-25);
+    for(let i=6;i>0;i--)oval(x+Math.sin(clock*4+i)*14,y+i*20,22,17,i%2?'#2e7d32':'#9e9d24');
+    oval(x,y,34,26,'#1b5e20');oval(x-12,y-9,7,7,'#ffeb3b');oval(x+12,y-9,7,7,'#ffeb3b');
+  }
+  if(water!==null){
+    ctx.fillStyle='rgba(21,101,192,.75)';ctx.beginPath();ctx.moveTo(0,viewH);
+    for(let x=0;x<=W;x+=20)ctx.lineTo(x,sy(water)+Math.sin(x/30+clock*3)*5);
+    ctx.lineTo(W,viewH);ctx.fill();
+  }
+  text(height+' m',16,40,28,'left');
+  text('Best '+best+' m',W-16,38,18,'right');
+  if(over){
+    ctx.fillStyle='rgba(255,255,255,.7)';ctx.fillRect(0,0,W,viewH);
+    text(height+' m',200,viewH/2-30,56);
+    text('Tap to jump again',200,viewH/2+20,22);
+    if(TEST)text('Testing: tap here to start from 0',200,40+viewH*.05,16);
+    if(newBest)text('NEW BEST!',200,viewH/2-95,38+Math.sin(performance.now()/150)*3);
+  }
+  for(const q of parts)oval(q.x,sy(q.y),3.5,3.5,q.c);
+  if(!started||paused){
+    ctx.fillStyle='rgba(255,255,255,.82)';ctx.fillRect(0,0,W,viewH);
+    if(paused)text('Paused',200,viewH/2-20,44);
+    else{
+      text('Frog Jump',200,viewH/2-70,54);
+      text('Hold where you want to go, or use ← →',200,viewH/2+5,17);
+    }
+    text(paused?'Tap to resume':'Tap to play',200,viewH/2+60,24);
+  }
+  ctx.restore();
+}
+const toWorld=e=>(e.clientX-cv.getBoundingClientRect().left-(cw-viewW)/2)/scale;
+let endedAt=0;
+cv.addEventListener('pointerdown',e=>{
+  unlock();
+  if(!started||paused){started=true;paused=false;return}
+  if(over){
+    if(performance.now()-endedAt>300){
+      if(TEST&&e.clientY<ch*.15){section=0;save()}
+      reset();
+    }
+    return;
+  }
+  cv.setPointerCapture(e.pointerId);pointer=toWorld(e);
+});
+cv.addEventListener('pointermove',e=>{if(pointer!==null)pointer=toWorld(e)});
+for(const n of['pointerup','pointercancel'])cv.addEventListener(n,()=>pointer=null);
+addEventListener('keydown',e=>{
+  if(e.key.startsWith('Arrow')||e.key===' ')e.preventDefault();
+  keys[e.key]=true;unlock();
+  if((!started||paused)&&(e.key===' '||e.key==='Enter'||e.key.startsWith('Arrow'))){started=true;paused=false;return}
+  if(over&&(e.key===' '||e.key==='Enter'))reset();
+});
+addEventListener('keyup',e=>keys[e.key]=false);
+addEventListener('blur',()=>{for(const k in keys)keys[k]=false;pointer=null});
+addEventListener('resize',resize);
+addEventListener('pagehide',save);
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden)return;
+  save();pointer=null;
+  if(started&&!over)paused=true;
+  if(ac)ac.suspend();
+});
+let last=performance.now(),acc=0;
+function loop(now){
+  const fdt=Math.min((now-last)/1000,.1);
+  acc+=fdt;last=now;
+  if(!paused){
+    frog.squash=Math.max(0,(frog.squash||0)-fdt);
+    for(const q of parts){q.x+=q.vx*fdt;q.vy-=600*fdt;q.y+=q.vy*fdt;q.t-=fdt}
+    parts=parts.filter(q=>q.t>0);
+  }
+  while(acc>=STEP){if(started&&!paused&&!over){update(STEP);if(over)endedAt=now}acc-=STEP}
+  draw();requestAnimationFrame(loop);
+}
+resize();reset();spawn();requestAnimationFrame(loop);
+</script>
+</body>
+</html>
