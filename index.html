@@ -516,8 +516,8 @@ async function startYouTube(){
     best=s.best||0;section=s.section||0;muted=!!s.muted;
   }catch(e){ytgame.health.logError()}
   showMute();reset();spawn();
+  ready=true;draw(); // replace the loading text before reporting ready
   ytgame.game.gameReady();
-  ready=true;
 }
 resize();reset();spawn();
 requestAnimationFrame(t=>{loop(t);if(YT)startYouTube()});
